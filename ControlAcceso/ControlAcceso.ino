@@ -406,6 +406,27 @@ AsyncTask tareaRFID(50, true, leerTarjeta);
 AsyncTask tareaTeclado(20, true, leerTeclado);
 AsyncTask tareaIndicadores(20, true, revisarAvisos);
 
+const byte PIN_PUERTA = 38;
+int lecturaAnteriorPuerta = -1;
+
+void revisarPuerta() {
+  int lecturaActual = digitalRead(PIN_PUERTA);
+
+  if (lecturaActual == lecturaAnteriorPuerta) {
+    return;
+  }
+
+  lecturaAnteriorPuerta = lecturaActual;
+
+  if (lecturaActual == LOW) {
+    Serial.println("Puerta cerrada.");
+  } else {
+    Serial.println("Puerta abierta.");
+  }
+}
+
+AsyncTask tareaPuerta(50, true, revisarPuerta);
+
 void setup() {
   Serial.begin(9600);
   SPI.begin();
@@ -428,6 +449,8 @@ void setup() {
   tareaRFID.Start();
   tareaTeclado.Start();
   tareaIndicadores.Start();
+  pinMode(PIN_PUERTA, INPUT_PULLUP);
+  tareaPuerta.Start(); 
 }
 
 void loop() {
@@ -435,4 +458,5 @@ void loop() {
   tareaRFID.Update();
   tareaTeclado.Update();
   tareaIndicadores.Update();
+  tareaPuerta.Update();
 }
