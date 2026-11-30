@@ -1,3 +1,6 @@
+// Control de acceso - Arduino Mega 2560
+// Prueba 13: RFID, PIN, máquina de estados, puerta, ambiente y luz
+
 #include <SPI.h>
 #include <MFRC522.h>
 #include <AsyncTaskLib.h>
@@ -8,12 +11,17 @@
 #include <DHT.h>
 #include <string.h>
 
+// ============================================================
+// PINES Y COMPONENTES
+// ============================================================
+
 // LCD: RS, E, D4, D5, D6, D7
 LiquidCrystal lcd(32, 33, 34, 35, 36, 37);
 
 // Lector RFID
 const byte PIN_SELECCION = 53;
 const byte PIN_RESET = 5;
+
 MFRC522 lector(PIN_SELECCION, PIN_RESET);
 
 // LED RGB y buzzer
@@ -21,7 +29,7 @@ const byte PIN_LED_VERDE = 30;
 const byte PIN_LED_ROJO = 31;
 const byte PIN_BUZZER = 8;
 
-// Teclado
+// Teclado matricial
 const byte FILAS = 4;
 const byte COLUMNAS = 4;
 
@@ -38,7 +46,21 @@ byte pinesColumnas[COLUMNAS] = {26, 27, 28, 29};
 Keypad teclado(makeKeymap(mapaTeclas), pinesFilas, pinesColumnas,
                FILAS, COLUMNAS);
 
-// Usuarios guardados en la EEPROM
+// Puerta: interruptor en Wokwi, sensor Hall en el montaje físico
+const byte PIN_PUERTA = 38;
+int lecturaAnteriorPuerta = -1;
+
+// Temperatura y humedad: DHT22 en Wokwi
+const byte PIN_DHT = 39;
+DHT sensorAmbiente(PIN_DHT, DHT22);
+
+// Sensor de luz: salida AO del módulo conectada a A0 del Mega
+const byte PIN_LUZ = A0;
+
+// ============================================================
+// USUARIOS, CONTRASEÑAS Y TURNOS
+// ============================================================
+
 struct Usuario {
   byte uid[4];
   char nombre[12];
@@ -57,63 +79,33 @@ const Usuario usuariosIniciales[CANTIDAD_USUARIOS] = {
 
 Usuario usuarioActual;
 byte indiceUsuarioActual = 0;
-byte intentosFallidos[CANTIDAD_USUARIOS] = {0, 0, 0};
+
 const byte MAX_INTENTOS = 3;
+byte intentosFallidos[CANTIDAD_USUARIOS] = {0, 0, 0};
 
 char pinIngresado[5];
 byte digitosPIN = 0;
 
-// Tiempos para la prueba en Wokwi
+// Tiempos de prueba en Wokwi
 const unsigned long DURACION_FRANJA = 20000UL;
 const unsigned long DURACION_LED = 2000UL;
 const unsigned long DURACION_BLOQUEO = 10000UL;
 
 const char rolesPorFranja[3][12] = {
-  "Operario", "Coordinador", "Gerente"
+  "Operario",
+  "Coordinador",
+  "Gerente"
 };
 
 byte franjaActual = 0;
 unsigned long inicioFranja = 0;
 unsigned long inicioAviso = 0;
 
-// Los siete estados del acceso
-enum EstadoAcceso {
-  REPOSO,
-  VALIDANDO_TARJETA,
-  ESPERANDO_PIN,
-  VALIDANDO_PIN,
-  ACCESO_CONCEDIDO,
-  ACCESO_DENEGADO,
-  BLOQUEADO
-};
+// ============================================================
+// MEMORIA EEPROM
+// ============================================================
 
-// El motivo permite decidir qué mostrar y si se puede reintentar.
-enum MotivoDenegacion {
-  TARJETA_DESCONOCIDA,
-  FUERA_DE_TURNO,
-  PIN_INCORRECTO
-};
-
-MotivoDenegacion motivo = TARJETA_DESCONOCIDA;
-
-StateMachine maquina(7, 13);  // 7 estados, 13 transiciones
-byte estadoSolicitado = REPOSO;
-
-// Condiciones que utiliza la librería para cambiar de estado
-bool pideReposo()         { return estadoSolicitado == REPOSO; }
-bool pideValidarTarjeta() { return estadoSolicitado == VALIDANDO_TARJETA; }
-bool pideEsperarPIN()     { return estadoSolicitado == ESPERANDO_PIN; }
-bool pideValidarPIN()     { return estadoSolicitado == VALIDANDO_PIN; }
-bool pideConceder()       { return estadoSolicitado == ACCESO_CONCEDIDO; }
-bool pideDenegar()        { return estadoSolicitado == ACCESO_DENEGADO; }
-bool pideBloquear()       { return estadoSolicitado == BLOQUEADO; }
-
-void cambiarEstado(byte nuevoEstado) {
-  estadoSolicitado = nuevoEstado;
-  maquina.Update();
-}
-
-// EEPROM
+// La posición 0 guarda la marca. Los usuarios empiezan en la 1.
 int direccionUsuario(byte indice) {
   return 1 + indice * sizeof(Usuario);
 }
@@ -132,7 +124,49 @@ void prepararEEPROM() {
   Serial.println("EEPROM: se guardaron los tres usuarios.");
 }
 
-// Pantalla LCD
+// ============================================================
+// MÁQUINA DE ESTADOS DEL ACCESO
+// ============================================================
+
+enum EstadoAcceso {
+  REPOSO,
+  VALIDANDO_TARJETA,
+  ESPERANDO_PIN,
+  VALIDANDO_PIN,
+  ACCESO_CONCEDIDO,
+  ACCESO_DENEGADO,
+  BLOQUEADO
+};
+
+enum MotivoDenegacion {
+  TARJETA_DESCONOCIDA,
+  FUERA_DE_TURNO,
+  PIN_INCORRECTO
+};
+
+MotivoDenegacion motivo = TARJETA_DESCONOCIDA;
+
+StateMachine maquina(7, 13);  // 7 estados y 13 transiciones
+byte estadoSolicitado = REPOSO;
+
+// Condiciones que consulta la máquina para elegir la transición.
+bool pideReposo()         { return estadoSolicitado == REPOSO; }
+bool pideValidarTarjeta() { return estadoSolicitado == VALIDANDO_TARJETA; }
+bool pideEsperarPIN()     { return estadoSolicitado == ESPERANDO_PIN; }
+bool pideValidarPIN()     { return estadoSolicitado == VALIDANDO_PIN; }
+bool pideConceder()       { return estadoSolicitado == ACCESO_CONCEDIDO; }
+bool pideDenegar()        { return estadoSolicitado == ACCESO_DENEGADO; }
+bool pideBloquear()       { return estadoSolicitado == BLOQUEADO; }
+
+void cambiarEstado(byte nuevoEstado) {
+  estadoSolicitado = nuevoEstado;
+  maquina.Update();
+}
+
+// ============================================================
+// PANTALLA LCD
+// ============================================================
+
 void mostrarMensaje(const char primera[], const char segunda[]) {
   lcd.clear();
   lcd.setCursor(0, 0);
@@ -157,7 +191,10 @@ bool estaEnTurno() {
   return strcmp(usuarioActual.rol, rolesPorFranja[franjaActual]) == 0;
 }
 
-// Acciones al entrar en los estados
+// ============================================================
+// ACCIONES AL ENTRAR EN CADA ESTADO
+// ============================================================
+
 void entrarReposo() {
   digitalWrite(PIN_LED_VERDE, LOW);
   digitalWrite(PIN_LED_ROJO, LOW);
@@ -178,6 +215,7 @@ void entrarConcedido() {
   mostrarMensaje("Bienvenido", usuarioActual.nombre);
   digitalWrite(PIN_LED_VERDE, HIGH);
   tone(PIN_BUZZER, 1500, 300);
+
   inicioAviso = millis();
 }
 
@@ -192,12 +230,10 @@ void entrarDenegado() {
     mostrarMensaje("PIN incorrecto", "Intento ");
     lcd.print(intentos);
     lcd.print(" de 3");
-
   } else if (motivo == FUERA_DE_TURNO) {
     Serial.print("Fuera de turno para el rol ");
     Serial.println(usuarioActual.rol);
     mostrarMensaje("Fuera de turno", usuarioActual.rol);
-
   } else {
     Serial.println("Tarjeta desconocida.");
     mostrarMensaje("Tarjeta", "desconocida");
@@ -205,18 +241,24 @@ void entrarDenegado() {
 
   digitalWrite(PIN_LED_ROJO, HIGH);
   tone(PIN_BUZZER, 350, 300);
+
   inicioAviso = millis();
 }
 
 void entrarBloqueado() {
   Serial.println("Acceso bloqueado por 10 segundos.");
   mostrarMensaje("Acceso bloqueado", "Espere 10 s");
+
   digitalWrite(PIN_LED_ROJO, HIGH);
   tone(PIN_BUZZER, 350, 1000);
+
   inicioAviso = millis();
 }
 
-// Transiciones de la máquina de estados
+// ============================================================
+// TRANSICIONES ENTRE ESTADOS
+// ============================================================
+
 void configurarMaquina() {
   maquina.AddTransition(REPOSO, VALIDANDO_TARJETA, pideValidarTarjeta);
 
@@ -247,7 +289,10 @@ void configurarMaquina() {
   maquina.SetState(REPOSO, false, true);
 }
 
-// Cambio automático de rol
+// ============================================================
+// CAMBIO AUTOMÁTICO DE TURNO
+// ============================================================
+
 void actualizarHorario() {
   if (millis() - inicioFranja < DURACION_FRANJA) {
     return;
@@ -273,7 +318,10 @@ void actualizarHorario() {
   }
 }
 
-// Lectura y validación de la tarjeta
+// ============================================================
+// LECTURA Y VALIDACIÓN DE LA TARJETA RFID
+// ============================================================
+
 void validarTarjeta() {
   actualizarHorario();
 
@@ -283,7 +331,6 @@ void validarTarjeta() {
     if (lector.uid.size == sizeof(usuarioActual.uid) &&
         memcmp(lector.uid.uidByte, usuarioActual.uid,
                sizeof(usuarioActual.uid)) == 0) {
-
       indiceUsuarioActual = i;
 
       if (estaEnTurno()) {
@@ -314,22 +361,26 @@ void leerTarjeta() {
   cambiarEstado(VALIDANDO_TARJETA);
 
   Serial.print("UID leido: ");
+
   for (byte i = 0; i < lector.uid.size; i++) {
     if (i > 0) Serial.print(':');
     if (lector.uid.uidByte[i] < 0x10) Serial.print('0');
     Serial.print(lector.uid.uidByte[i], HEX);
   }
-  Serial.println();
 
+  Serial.println();
   validarTarjeta();
   lector.PICC_HaltA();
 }
 
-// Lectura y validación del PIN
+// ============================================================
+// TECLADO Y VALIDACIÓN DEL PIN
+// ============================================================
+
 void validarPIN() {
   actualizarHorario();
 
-  // Si acaba de vencer el turno, actualizarHorario() cancela el ingreso.
+  // Si venció el turno, actualizarHorario() ya canceló el ingreso.
   if (maquina.GetState() != VALIDANDO_PIN) return;
 
   pinIngresado[digitosPIN] = '\0';
@@ -360,7 +411,6 @@ void leerTeclado() {
     digitosPIN = 0;
     mostrarPantallaPIN();
     Serial.println("PIN borrado. Escribelo de nuevo.");
-
   } else if (tecla == '#') {
     if (digitosPIN == 4) {
       cambiarEstado(VALIDANDO_PIN);
@@ -369,7 +419,6 @@ void leerTeclado() {
       mostrarMensaje("PIN incompleto", "Faltan digitos");
       Serial.println("Completa los 4 digitos.");
     }
-
   } else if (tecla >= '0' && tecla <= '9' && digitosPIN < 4) {
     pinIngresado[digitosPIN] = tecla;
     digitosPIN++;
@@ -377,7 +426,10 @@ void leerTeclado() {
   }
 }
 
-// Duración de los mensajes y del bloqueo
+// ============================================================
+// DURACIÓN DE LOS AVISOS Y DEL BLOQUEO
+// ============================================================
+
 void revisarAvisos() {
   byte estado = maquina.GetState();
   unsigned long tiempoPasado = millis() - inicioAviso;
@@ -386,10 +438,8 @@ void revisarAvisos() {
     intentosFallidos[indiceUsuarioActual] = 0;
     Serial.println("Bloqueo terminado. Presenta una tarjeta.");
     cambiarEstado(REPOSO);
-
   } else if (estado == ACCESO_CONCEDIDO && tiempoPasado >= DURACION_LED) {
     cambiarEstado(REPOSO);
-
   } else if (estado == ACCESO_DENEGADO && tiempoPasado >= DURACION_LED) {
     actualizarHorario();
 
@@ -401,15 +451,11 @@ void revisarAvisos() {
   }
 }
 
-// Tareas periódicas
-AsyncTask tareaHorario(50, true, actualizarHorario);
-AsyncTask tareaRFID(50, true, leerTarjeta);
-AsyncTask tareaTeclado(20, true, leerTeclado);
-AsyncTask tareaIndicadores(20, true, revisarAvisos);
+// ============================================================
+// SENSORES: PUERTA, TEMPERATURA, HUMEDAD Y LUZ
+// ============================================================
 
-const byte PIN_PUERTA = 38;
-int lecturaAnteriorPuerta = -1;
-
+// Prueba 11: informa la posición inicial y cada cambio de la puerta.
 void revisarPuerta() {
   int lecturaActual = digitalRead(PIN_PUERTA);
 
@@ -426,11 +472,7 @@ void revisarPuerta() {
   }
 }
 
-AsyncTask tareaPuerta(50, true, revisarPuerta);
-
-const byte PIN_DHT = 39;
-DHT sensorAmbiente(PIN_DHT, DHT22);  // DHT22 en Wokwi
-
+// Prueba 12: temperatura en grados Celsius y humedad en porcentaje.
 void leerAmbiente() {
   float temperatura = sensorAmbiente.readTemperature();
   float humedad = sensorAmbiente.readHumidity();
@@ -447,7 +489,29 @@ void leerAmbiente() {
   Serial.println(" %");
 }
 
+// Prueba 13: lectura analógica del sensor de luz.
+void leerLuz() {
+  int lecturaLuz = analogRead(PIN_LUZ);
+
+  Serial.print("Luz (lectura analogica): ");
+  Serial.println(lecturaLuz);
+}
+
+// ============================================================
+// TAREAS PERIÓDICAS
+// ============================================================
+
+AsyncTask tareaHorario(50, true, actualizarHorario);
+AsyncTask tareaRFID(50, true, leerTarjeta);
+AsyncTask tareaTeclado(20, true, leerTeclado);
+AsyncTask tareaIndicadores(20, true, revisarAvisos);
+AsyncTask tareaPuerta(50, true, revisarPuerta);
 AsyncTask tareaAmbiente(2000, true, leerAmbiente);
+AsyncTask tareaLuz(2000, true, leerLuz);
+
+// ============================================================
+// INICIALIZACIÓN Y CICLO PRINCIPAL
+// ============================================================
 
 void setup() {
   Serial.begin(9600);
@@ -458,6 +522,8 @@ void setup() {
   pinMode(PIN_LED_VERDE, OUTPUT);
   pinMode(PIN_LED_ROJO, OUTPUT);
   pinMode(PIN_BUZZER, OUTPUT);
+  pinMode(PIN_PUERTA, INPUT_PULLUP);
+  sensorAmbiente.begin();
 
   prepararEEPROM();
   inicioFranja = millis();
@@ -471,10 +537,9 @@ void setup() {
   tareaRFID.Start();
   tareaTeclado.Start();
   tareaIndicadores.Start();
-  pinMode(PIN_PUERTA, INPUT_PULLUP);
-  tareaPuerta.Start(); 
-  sensorAmbiente.begin();
+  tareaPuerta.Start();
   tareaAmbiente.Start();
+  tareaLuz.Start();
 }
 
 void loop() {
@@ -484,4 +549,5 @@ void loop() {
   tareaIndicadores.Update();
   tareaPuerta.Update();
   tareaAmbiente.Update();
+  tareaLuz.Update();
 }
