@@ -5,6 +5,7 @@
 #include <EEPROM.h>
 #include <Keypad.h>
 #include <LiquidCrystal.h>
+#include <DHT.h>
 #include <string.h>
 
 // LCD: RS, E, D4, D5, D6, D7
@@ -427,6 +428,27 @@ void revisarPuerta() {
 
 AsyncTask tareaPuerta(50, true, revisarPuerta);
 
+const byte PIN_DHT = 39;
+DHT sensorAmbiente(PIN_DHT, DHT22);  // DHT22 en Wokwi
+
+void leerAmbiente() {
+  float temperatura = sensorAmbiente.readTemperature();
+  float humedad = sensorAmbiente.readHumidity();
+
+  if (isnan(temperatura) || isnan(humedad)) {
+    Serial.println("No se pudo leer el sensor de ambiente.");
+    return;
+  }
+
+  Serial.print("Temperatura: ");
+  Serial.print(temperatura, 1);
+  Serial.print(" C | Humedad: ");
+  Serial.print(humedad, 1);
+  Serial.println(" %");
+}
+
+AsyncTask tareaAmbiente(2000, true, leerAmbiente);
+
 void setup() {
   Serial.begin(9600);
   SPI.begin();
@@ -451,6 +473,8 @@ void setup() {
   tareaIndicadores.Start();
   pinMode(PIN_PUERTA, INPUT_PULLUP);
   tareaPuerta.Start(); 
+  sensorAmbiente.begin();
+  tareaAmbiente.Start();
 }
 
 void loop() {
@@ -459,4 +483,5 @@ void loop() {
   tareaTeclado.Update();
   tareaIndicadores.Update();
   tareaPuerta.Update();
+  tareaAmbiente.Update();
 }
