@@ -57,6 +57,13 @@ DHT sensorAmbiente(PIN_DHT, DHT22);
 // Sensor de luz: salida AO del módulo conectada a A0 del Mega
 const byte PIN_LUZ = A0;
 
+// Prueba 14: últimas lecturas para mostrar en el LCD
+bool viendoAmbiente = false;
+bool ambienteDisponible = false;
+float ultimaTemperatura = 0;
+float ultimaHumedad = 0;
+int ultimaLuz = -1;
+
 // ============================================================
 // USUARIOS, CONTRASEÑAS Y TURNOS
 // ============================================================
@@ -124,6 +131,55 @@ void prepararEEPROM() {
   Serial.println("EEPROM: se guardaron los tres usuarios.");
 }
 
+// Prueba 15: perfiles térmicos de los usuarios
+enum PreferenciaTermica {
+  PREFIERE_FRESCO,
+  PREFIERE_TEMPLADO,
+  PREFIERE_CALIDO
+};
+
+// Mismo orden que usuariosIniciales: Steven, Sergio y Santiago.
+const byte preferenciasIniciales[CANTIDAD_USUARIOS] = {
+  PREFIERE_FRESCO,
+  PREFIERE_TEMPLADO,
+  PREFIERE_CALIDO
+};
+
+// Primer espacio libre después de los tres registros de usuario.
+const int DIR_MARCA_PERFILES = 1 + CANTIDAD_USUARIOS * sizeof(Usuario);
+const int DIR_PRIMER_PERFIL = DIR_MARCA_PERFILES + 1;
+const byte MARCA_PERFILES = 0xB1;
+
+void prepararPerfilesTermicos() {
+  if (EEPROM.read(DIR_MARCA_PERFILES) == MARCA_PERFILES) {
+    return;
+  }
+
+  for (byte i = 0; i < CANTIDAD_USUARIOS; i++) {
+    EEPROM.update(DIR_PRIMER_PERFIL + i, preferenciasIniciales[i]);
+  }
+
+  EEPROM.update(DIR_MARCA_PERFILES, MARCA_PERFILES);
+}
+
+void mostrarPerfilTermico() {
+  byte preferencia = EEPROM.read(DIR_PRIMER_PERFIL + indiceUsuarioActual);
+
+  Serial.print("Perfil termico de ");
+  Serial.print(usuarioActual.nombre);
+  Serial.print(": ");
+
+  if (preferencia == PREFIERE_FRESCO) {
+    Serial.println("Prefiere fresco");
+  } else if (preferencia == PREFIERE_TEMPLADO) {
+    Serial.println("Prefiere templado");
+  } else if (preferencia == PREFIERE_CALIDO) {
+    Serial.println("Prefiere calido");
+  } else {
+    Serial.println("Perfil desconocido");
+  }
+}
+
 // ============================================================
 // MÁQUINA DE ESTADOS DEL ACCESO
 // ============================================================
@@ -179,6 +235,33 @@ void mostrarRol() {
   mostrarMensaje("Rol habilitado:", rolesPorFranja[franjaActual]);
 }
 
+void mostrarPantallaAmbiente() {
+  lcd.clear();
+  lcd.setCursor(0, 0);
+
+  if (ambienteDisponible) {
+    lcd.print("T:");
+    lcd.print(ultimaTemperatura, 1);
+    lcd.print("C H:");
+    lcd.print(ultimaHumedad, 0);
+    lcd.print('%');
+  } else {
+    lcd.print("DHT sin lectura");
+  }
+
+  lcd.setCursor(0, 1);
+  lcd.print("Luz:");
+
+  if (ultimaLuz >= 0) {
+    lcd.print(ultimaLuz);
+  } else {
+    lcd.print("--");
+  }
+
+  lcd.setCursor(9, 1);
+  lcd.print("*:Salir");
+}
+
 void mostrarPantallaPIN() {
   mostrarMensaje(usuarioActual.nombre, "Digite PIN: ");
 
@@ -196,6 +279,8 @@ bool estaEnTurno() {
 // ============================================================
 
 void entrarReposo() {
+  viendoAmbiente = false;
+  
   digitalWrite(PIN_LED_VERDE, LOW);
   digitalWrite(PIN_LED_ROJO, LOW);
   digitosPIN = 0;
@@ -211,6 +296,7 @@ void entrarEsperandoPIN() {
 void entrarConcedido() {
   Serial.print("PIN correcto para ");
   Serial.println(usuarioActual.nombre);
+  mostrarPerfilTermico();
 
   mostrarMensaje("Bienvenido", usuarioActual.nombre);
   digitalWrite(PIN_LED_VERDE, HIGH);
@@ -313,7 +399,7 @@ void actualizarHorario() {
   if (estado == ESPERANDO_PIN || estado == VALIDANDO_PIN) {
     Serial.println("Cambio de turno. Presenta una tarjeta.");
     cambiarEstado(REPOSO);
-  } else if (estado == REPOSO) {
+  } else if (estado == REPOSO && !viendoAmbiente) {
     mostrarRol();
   }
 }
@@ -357,7 +443,8 @@ void leerTarjeta() {
   if (maquina.GetState() != REPOSO) return;
   if (!lector.PICC_IsNewCardPresent()) return;
   if (!lector.PICC_ReadCardSerial()) return;
-
+  
+  viendoAmbiente = false;
   cambiarEstado(VALIDANDO_TARJETA);
 
   Serial.print("UID leido: ");
@@ -401,9 +488,25 @@ void validarPIN() {
 }
 
 void leerTeclado() {
-  char tecla = teclado.getKey();
+    char tecla = teclado.getKey();
 
-  if (tecla == NO_KEY || maquina.GetState() != ESPERANDO_PIN) {
+  if (tecla == NO_KEY) {
+    return;
+  }
+
+  if (maquina.GetState() == REPOSO) {
+    if (tecla == 'A') {
+      viendoAmbiente = true;
+      mostrarPantallaAmbiente();
+    } else if (tecla == '*' && viendoAmbiente) {
+      viendoAmbiente = false;
+      mostrarRol();
+    }
+
+    return;
+  }
+
+  if (maquina.GetState() != ESPERANDO_PIN) {
     return;
   }
 
@@ -478,9 +581,14 @@ void leerAmbiente() {
   float humedad = sensorAmbiente.readHumidity();
 
   if (isnan(temperatura) || isnan(humedad)) {
+    ambienteDisponible = false;
     Serial.println("No se pudo leer el sensor de ambiente.");
     return;
   }
+  
+  ultimaTemperatura = temperatura;
+  ultimaHumedad = humedad;
+  ambienteDisponible = true;
 
   Serial.print("Temperatura: ");
   Serial.print(temperatura, 1);
@@ -491,10 +599,14 @@ void leerAmbiente() {
 
 // Prueba 13: lectura analógica del sensor de luz.
 void leerLuz() {
-  int lecturaLuz = analogRead(PIN_LUZ);
+  ultimaLuz = analogRead(PIN_LUZ);
 
   Serial.print("Luz (lectura analogica): ");
-  Serial.println(lecturaLuz);
+  Serial.println(ultimaLuz);
+
+  if (maquina.GetState() == REPOSO && viendoAmbiente) {
+    mostrarPantallaAmbiente();
+  }
 }
 
 // ============================================================
@@ -526,6 +638,7 @@ void setup() {
   sensorAmbiente.begin();
 
   prepararEEPROM();
+  prepararPerfilesTermicos();
   inicioFranja = millis();
   configurarMaquina();
 
