@@ -90,6 +90,9 @@ byte indiceUsuarioActual = 0;
 const byte MAX_INTENTOS = 3;
 byte intentosFallidos[CANTIDAD_USUARIOS] = {0, 0, 0};
 
+// Prueba 16: una posición por usuario, en el orden Steven, Sergio y Santiago.
+bool presente[CANTIDAD_USUARIOS] = {false, false, false};
+
 char pinIngresado[5];
 byte digitosPIN = 0;
 
@@ -263,7 +266,11 @@ void mostrarPantallaAmbiente() {
 }
 
 void mostrarPantallaPIN() {
-  mostrarMensaje(usuarioActual.nombre, "Digite PIN: ");
+  if (presente[indiceUsuarioActual]) {
+    mostrarMensaje(usuarioActual.nombre, "Salida D: ");
+  } else {
+    mostrarMensaje(usuarioActual.nombre, "Entrada #: ");
+  }
 
   for (byte i = 0; i < digitosPIN; i++) {
     lcd.print('*');
@@ -293,15 +300,55 @@ void entrarEsperandoPIN() {
   mostrarPantallaPIN();
 }
 
+void mostrarPresentes() {
+  byte cantidad = 0;
+  Serial.print("Presentes: ");
+
+  for (byte i = 0; i < CANTIDAD_USUARIOS; i++) {
+    if (presente[i]) {
+      Usuario usuario;
+      EEPROM.get(direccionUsuario(i), usuario);
+
+      if (cantidad > 0) {
+        Serial.print(", ");
+      }
+
+      Serial.print(usuario.nombre);
+      cantidad++;
+    }
+  }
+
+  if (cantidad == 0) {
+    Serial.print("ninguno");
+  }
+
+  Serial.print(" | Total: ");
+  Serial.println(cantidad);
+}
+
 void entrarConcedido() {
   Serial.print("PIN correcto para ");
   Serial.println(usuarioActual.nombre);
-  mostrarPerfilTermico();
 
-  mostrarMensaje("Bienvenido", usuarioActual.nombre);
+  if (presente[indiceUsuarioActual]) {
+    presente[indiceUsuarioActual] = false;
+
+    Serial.print("Salida aceptada: ");
+    Serial.println(usuarioActual.nombre);
+    mostrarMensaje("Salida aceptada", usuarioActual.nombre);
+  } else {
+    presente[indiceUsuarioActual] = true;
+
+    Serial.print("Entrada registrada: ");
+    Serial.println(usuarioActual.nombre);
+    mostrarPerfilTermico();
+    mostrarMensaje("Bienvenido", usuarioActual.nombre);
+  }
+
+  mostrarPresentes();
+
   digitalWrite(PIN_LED_VERDE, HIGH);
   tone(PIN_BUZZER, 1500, 300);
-
   inicioAviso = millis();
 }
 
@@ -396,7 +443,7 @@ void actualizarHorario() {
 
   byte estado = maquina.GetState();
 
-  if (estado == ESPERANDO_PIN || estado == VALIDANDO_PIN) {
+  if ((estado == ESPERANDO_PIN || estado == VALIDANDO_PIN) && !presente[indiceUsuarioActual]) {
     Serial.println("Cambio de turno. Presenta una tarjeta.");
     cambiarEstado(REPOSO);
   } else if (estado == REPOSO && !viendoAmbiente) {
@@ -419,12 +466,16 @@ void validarTarjeta() {
                sizeof(usuarioActual.uid)) == 0) {
       indiceUsuarioActual = i;
 
-      if (estaEnTurno()) {
+      if (presente[i] || estaEnTurno()) {
         Serial.print("Usuario reconocido: ");
         Serial.print(usuarioActual.nombre);
         Serial.print(" | ");
         Serial.println(usuarioActual.rol);
-        Serial.println("Escribe tu PIN de 4 digitos y pulsa #.");
+        if (presente[i]) {
+          Serial.println("Salida: escribe tu PIN y pulsa D.");
+        } else {
+          Serial.println("Entrada: escribe tu PIN y pulsa #.");
+        }
 
         cambiarEstado(ESPERANDO_PIN);
       } else {
@@ -514,8 +565,18 @@ void leerTeclado() {
     digitosPIN = 0;
     mostrarPantallaPIN();
     Serial.println("PIN borrado. Escribelo de nuevo.");
-  } else if (tecla == '#') {
-    if (digitosPIN == 4) {
+  } else if (tecla == '#' || tecla == 'D') {
+  if (presente[indiceUsuarioActual] && tecla == '#') {
+    mostrarMensaje("Ya esta dentro", "D: salir con PIN");
+    return;
+  }
+
+  if (!presente[indiceUsuarioActual] && tecla == 'D') {
+    mostrarMensaje("Esta fuera", "#: confirmar");
+    return;
+  }
+
+  if (digitosPIN == 4) {
       cambiarEstado(VALIDANDO_PIN);
       validarPIN();
     } else {
@@ -546,7 +607,7 @@ void revisarAvisos() {
   } else if (estado == ACCESO_DENEGADO && tiempoPasado >= DURACION_LED) {
     actualizarHorario();
 
-    if (motivo == PIN_INCORRECTO && estaEnTurno()) {
+    if (motivo == PIN_INCORRECTO && (presente[indiceUsuarioActual] || estaEnTurno())) {
       cambiarEstado(ESPERANDO_PIN);
     } else {
       cambiarEstado(REPOSO);
