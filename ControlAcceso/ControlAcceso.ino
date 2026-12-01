@@ -155,6 +155,50 @@ const int DIR_MARCA_PERFILES = 1 + CANTIDAD_USUARIOS * sizeof(Usuario);
 const int DIR_PRIMER_PERFIL = DIR_MARCA_PERFILES + 1;
 const byte MARCA_PERFILES = 0xB1;
 
+// Prueba 18: contador de usos del PIN por usuario.
+const byte MAX_USOS_PIN = 4;
+const int DIR_PRIMER_CONTADOR = DIR_PRIMER_PERFIL + CANTIDAD_USUARIOS;
+const int DIR_MARCA_USOS = DIR_PRIMER_CONTADOR + CANTIDAD_USUARIOS;
+const byte MARCA_USOS = 0xC1;
+
+char pinNuevo[5];
+bool confirmandoPIN = false;
+
+void prepararContadoresPIN() {
+  if (EEPROM.read(DIR_MARCA_USOS) == MARCA_USOS) {
+    return;
+  }
+
+  for (byte i = 0; i < CANTIDAD_USUARIOS; i++) {
+    EEPROM.update(DIR_PRIMER_CONTADOR + i, 0);
+  }
+
+  EEPROM.update(DIR_MARCA_USOS, MARCA_USOS);
+}
+
+byte usosPINActual() {
+  return EEPROM.read(DIR_PRIMER_CONTADOR + indiceUsuarioActual);
+}
+
+bool debeCambiarPIN() {
+  return usosPINActual() >= MAX_USOS_PIN;
+}
+
+void registrarUsoPIN() {
+  byte usos = usosPINActual();
+
+  if (usos < MAX_USOS_PIN) {
+    usos++;
+    EEPROM.update(DIR_PRIMER_CONTADOR + indiceUsuarioActual, usos);
+  }
+
+  Serial.print("Usos del PIN de ");
+  Serial.print(usuarioActual.nombre);
+  Serial.print(": ");
+  Serial.print(usos);
+  Serial.println(" de 4.");
+}
+
 void prepararPerfilesTermicos() {
   if (EEPROM.read(DIR_MARCA_PERFILES) == MARCA_PERFILES) {
     return;
@@ -196,7 +240,8 @@ enum EstadoAcceso {
   VALIDANDO_PIN,
   ACCESO_CONCEDIDO,
   ACCESO_DENEGADO,
-  BLOQUEADO
+  BLOQUEADO,
+  CAMBIANDO_PIN
 };
 
 enum MotivoDenegacion {
@@ -207,7 +252,7 @@ enum MotivoDenegacion {
 
 MotivoDenegacion motivo = TARJETA_DESCONOCIDA;
 
-StateMachine maquina(7, 13);  // 7 estados y 13 transiciones
+StateMachine maquina(8, 16);  // 7 estados y 13 transiciones
 byte estadoSolicitado = REPOSO;
 
 // Condiciones que consulta la máquina para elegir la transición.
@@ -218,6 +263,7 @@ bool pideValidarPIN()     { return estadoSolicitado == VALIDANDO_PIN; }
 bool pideConceder()       { return estadoSolicitado == ACCESO_CONCEDIDO; }
 bool pideDenegar()        { return estadoSolicitado == ACCESO_DENEGADO; }
 bool pideBloquear()       { return estadoSolicitado == BLOQUEADO; }
+bool pideCambiarPIN()     {return estadoSolicitado == CAMBIANDO_PIN; }
 
 void cambiarEstado(byte nuevoEstado) {
   estadoSolicitado = nuevoEstado;
@@ -348,6 +394,7 @@ void entrarConcedido() {
   }
 
   mostrarPresentes();
+  registrarUsoPIN();
 
   digitalWrite(PIN_LED_VERDE, HIGH);
   tone(PIN_BUZZER, 1500, 300);
@@ -390,6 +437,84 @@ void entrarBloqueado() {
   inicioAviso = millis();
 }
 
+void mostrarCambioPIN(const char mensaje[]) {
+  mostrarMensaje(mensaje, "PIN: ");
+
+  for (byte i = 0; i < digitosPIN; i++) {
+    lcd.print('*');
+  }
+}
+
+void entrarCambioPIN() {
+  digitalWrite(PIN_LED_VERDE, LOW);
+  digitalWrite(PIN_LED_ROJO, LOW);
+
+  confirmandoPIN = false;
+  digitosPIN = 0;
+  mostrarCambioPIN("Nuevo PIN y #");
+  Serial.println("Cambio obligatorio. Escribe un PIN nuevo de 4 digitos.");
+}
+
+void leerCambioPIN(char tecla) {
+  if (tecla == 'D') {
+    Serial.println("Cambio pendiente. Presenta tu tarjeta para continuar.");
+    cambiarEstado(REPOSO);
+    return;
+  }
+
+  if (tecla == '*') {
+    digitosPIN = 0;
+  } else if (tecla >= '0' && tecla <= '9') {
+    if (digitosPIN < 4) {
+      pinIngresado[digitosPIN] = tecla;
+      digitosPIN++;
+    }
+  } else if (tecla == '#') {
+    if (digitosPIN < 4) {
+      mostrarCambioPIN("Faltan digitos");
+      return;
+    }
+
+    pinIngresado[4] = '\0';
+    digitosPIN = 0;
+
+    if (!confirmandoPIN) {
+      if (strcmp(pinIngresado, usuarioActual.pin) == 0) {
+        mostrarCambioPIN("Use otro PIN");
+        return;
+      }
+
+      strcpy(pinNuevo, pinIngresado);
+      confirmandoPIN = true;
+      mostrarCambioPIN("Repita PIN y #");
+      return;
+    }
+
+    if (strcmp(pinIngresado, pinNuevo) != 0) {
+      confirmandoPIN = false;
+      mostrarCambioPIN("Distintos. Nuevo");
+      return;
+    }
+
+    strcpy(usuarioActual.pin, pinNuevo);
+    EEPROM.put(direccionUsuario(indiceUsuarioActual), usuarioActual);
+    EEPROM.update(DIR_PRIMER_CONTADOR + indiceUsuarioActual, 0);
+
+    Serial.print("PIN actualizado para ");
+    Serial.println(usuarioActual.nombre);
+    cambiarEstado(REPOSO);
+    return;
+  } else {
+    return;
+  }
+
+  if (confirmandoPIN) {
+    mostrarCambioPIN("Repita PIN y #");
+  } else {
+    mostrarCambioPIN("Nuevo PIN y #");
+  }
+}
+
 // ============================================================
 // TRANSICIONES ENTRE ESTADOS
 // ============================================================
@@ -420,6 +545,11 @@ void configurarMaquina() {
   maquina.SetOnEntering(ACCESO_CONCEDIDO, entrarConcedido);
   maquina.SetOnEntering(ACCESO_DENEGADO, entrarDenegado);
   maquina.SetOnEntering(BLOQUEADO, entrarBloqueado);
+  maquina.AddTransition(ACCESO_CONCEDIDO, CAMBIANDO_PIN, pideCambiarPIN);
+  maquina.AddTransition(VALIDANDO_PIN, CAMBIANDO_PIN, pideCambiarPIN);
+  maquina.AddTransition(CAMBIANDO_PIN, REPOSO, pideReposo);
+
+  maquina.SetOnEntering(CAMBIANDO_PIN, entrarCambioPIN);
 
   maquina.SetState(REPOSO, false, true);
 }
@@ -527,7 +657,13 @@ void validarPIN() {
 
   if (strcmp(pinIngresado, usuarioActual.pin) == 0) {
     intentosFallidos[indiceUsuarioActual] = 0;
+
+  if (debeCambiarPIN()) {
+    Serial.println("Cambio pendiente. Actualiza tu PIN y presenta la tarjeta de nuevo.");
+    cambiarEstado(CAMBIANDO_PIN);
+  } else {
     cambiarEstado(ACCESO_CONCEDIDO);
+  }
   } else {
     intentosFallidos[indiceUsuarioActual]++;
 
@@ -545,6 +681,11 @@ void leerTeclado() {
 
   if (tecla == NO_KEY) {
     return;
+  }
+
+  if (maquina.GetState() == CAMBIANDO_PIN) {
+  leerCambioPIN(tecla);
+  return;
   }
 
   if (maquina.GetState() == REPOSO) {
@@ -604,12 +745,19 @@ void revisarAvisos() {
     intentosFallidos[indiceUsuarioActual] = 0;
     Serial.println("Bloqueo terminado. Presenta una tarjeta.");
     cambiarEstado(REPOSO);
+
   } else if (estado == ACCESO_CONCEDIDO && tiempoPasado >= DURACION_LED) {
-    cambiarEstado(REPOSO);
+    if (debeCambiarPIN()) {
+      cambiarEstado(CAMBIANDO_PIN);
+    } else {
+      cambiarEstado(REPOSO);
+    }
+
   } else if (estado == ACCESO_DENEGADO && tiempoPasado >= DURACION_LED) {
     actualizarHorario();
 
-    if (motivo == PIN_INCORRECTO && (presente[indiceUsuarioActual] || estaEnTurno())) {
+    if (motivo == PIN_INCORRECTO &&
+        (presente[indiceUsuarioActual] || estaEnTurno())) {
       cambiarEstado(ESPERANDO_PIN);
     } else {
       cambiarEstado(REPOSO);
@@ -809,6 +957,7 @@ void setup() {
 
   prepararEEPROM();
   prepararPerfilesTermicos();
+  prepararContadoresPIN();
   inicioFranja = millis();
   configurarMaquina();
 
