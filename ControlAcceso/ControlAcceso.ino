@@ -10,6 +10,7 @@
 #include <LiquidCrystal.h>
 #include <DHT.h>
 #include <string.h>
+#include <math.h>
 
 // ============================================================
 // PINES Y COMPONENTES
@@ -28,6 +29,7 @@ MFRC522 lector(PIN_SELECCION, PIN_RESET);
 const byte PIN_LED_VERDE = 30;
 const byte PIN_LED_ROJO = 31;
 const byte PIN_BUZZER = 8;
+const byte PIN_VENTILADOR = 6;
 
 // Teclado matricial
 const byte FILAS = 4;
@@ -52,7 +54,7 @@ int lecturaAnteriorPuerta = -1;
 
 // Temperatura y humedad: DHT22 en Wokwi
 const byte PIN_DHT = 39;
-DHT sensorAmbiente(PIN_DHT, DHT22);
+DHT sensorAmbiente(PIN_DHT, DHT11);
 
 // Sensor de luz: salida AO del módulo conectada a A0 del Mega
 const byte PIN_LUZ = A0;
@@ -79,9 +81,9 @@ const byte CANTIDAD_USUARIOS = 3;
 const byte MARCA_USUARIOS_V3 = 0xA3;
 
 const Usuario usuariosIniciales[CANTIDAD_USUARIOS] = {
-  {{0x01, 0x02, 0x03, 0x04}, "Steven",   "Operario",    "1234"},
-  {{0x11, 0x22, 0x33, 0x44}, "Sergio",   "Coordinador", "2468"},
-  {{0x55, 0x66, 0x77, 0x88}, "Santiago", "Gerente",     "1357"}
+  {{0xE6, 0xC5, 0xD4, 0x38}, "Steven",   "Operario",    "1234"},
+  {{0xA3, 0x72, 0xCA, 0x98}, "Sergio",   "Coordinador", "2468"},
+  {{0x62, 0xEC, 0xA9, 0x00}, "Santiago", "Gerente",     "1357"}
 };
 
 Usuario usuarioActual;
@@ -629,12 +631,112 @@ void revisarPuerta() {
 
   lecturaAnteriorPuerta = lecturaActual;
 
-  if (lecturaActual == LOW) {
+  if (lecturaActual == HIGH) {
     Serial.println("Puerta cerrada.");
   } else {
     Serial.println("Puerta abierta.");
   }
 }
+
+
+float calcularPMV(float temperatura, float humedad) {
+  const float metabolismo = 58.15;       // 1,0 met en W/m²
+  const float aislamiento = 0.155 * 0.5; // 0,5 clo en m²·K/W
+  const float areaRopa = 1.0 + 1.29 * aislamiento;
+  const float velocidadAire = 0.10;      // m/s
+
+  float presionVapor = humedad * 10.0 *
+      exp(16.6536 - 4030.183 / (temperatura + 235.0));
+
+  float temperaturaPiel = 35.7 - 0.028 * metabolismo;
+
+  // Buscamos la temperatura de la superficie de la ropa.
+  float inferior = min(temperatura, temperaturaPiel);
+  float superior = max(temperatura, temperaturaPiel);
+  float perdidaPorRopa = 0;
+
+  for (byte i = 0; i < 20; i++) {
+    float temperaturaRopa = (inferior + superior) / 2.0;
+    float diferencia = temperaturaRopa - temperatura;
+
+    float conveccionNatural = 2.38 * pow(fabs(diferencia), 0.25);
+    float conveccionForzada = 12.1 * sqrt(velocidadAire);
+    float conveccion = max(conveccionNatural, conveccionForzada);
+
+    float radiacion = 3.96e-8 *
+        (pow(temperaturaRopa + 273.0, 4) - pow(temperatura + 273.0, 4));
+
+    perdidaPorRopa = areaRopa * (radiacion + conveccion * diferencia);
+
+    if (temperaturaRopa + aislamiento * perdidaPorRopa > temperaturaPiel) {
+      superior = temperaturaRopa;
+    } else {
+      inferior = temperaturaRopa;
+    }
+  }
+
+  float perdidaPiel = 0.00305 * (5733.0 - 6.99 * metabolismo - presionVapor);
+  float respiracionHumeda = 0.000017 * metabolismo * (5867.0 - presionVapor);
+  float respiracionSeca = 0.0014 * metabolismo * (34.0 - temperatura);
+
+  // Para la actividad elegida de 1,0 met, el término de sudoración es cero.
+  float balance = metabolismo - perdidaPiel - respiracionHumeda
+                - respiracionSeca - perdidaPorRopa;
+
+  return (0.303 * exp(-0.036 * metabolismo) + 0.028) * balance;
+}
+
+
+void controlarVentilador(float pmv) {
+  byte cantidadPresentes = 0;
+  float sumaUmbrales = 0;
+
+  for (byte i = 0; i < CANTIDAD_USUARIOS; i++) {
+    if (presente[i]) {
+      byte preferencia = EEPROM.read(DIR_PRIMER_PERFIL + i);
+
+      if (preferencia == PREFIERE_FRESCO) {
+        sumaUmbrales += 0.2;
+      } else if (preferencia == PREFIERE_CALIDO) {
+        sumaUmbrales += 0.8;
+      } else {
+        sumaUmbrales += 0.5;
+      }
+
+      cantidadPresentes++;
+    }
+  }
+
+  Serial.print("PMV: ");
+  Serial.print(pmv, 2);
+
+  if (cantidadPresentes == 0) {
+    analogWrite(PIN_VENTILADOR, 0);
+    Serial.println(" | Sin personas | Ventilador: APAGADO");
+    return;
+  }
+
+  float umbralGrupo = sumaUmbrales / cantidadPresentes;
+  byte potencia = 0;
+
+  Serial.print(" | Umbral del grupo: ");
+  Serial.print(umbralGrupo, 2);
+
+  if (pmv > umbralGrupo + 0.5) {
+    potencia = 255;
+    Serial.print(" | Ventilador: ALTO");
+  } else if (pmv > umbralGrupo) {
+    potencia = 128;
+    Serial.print(" | Ventilador: MEDIO");
+  } else {
+    Serial.print(" | Ventilador: APAGADO");
+  }
+
+  analogWrite(PIN_VENTILADOR, potencia);
+  Serial.print(" | PWM: ");
+  Serial.println(potencia);
+}
+
 
 // Prueba 12: temperatura en grados Celsius y humedad en porcentaje.
 void leerAmbiente() {
@@ -644,6 +746,8 @@ void leerAmbiente() {
   if (isnan(temperatura) || isnan(humedad)) {
     ambienteDisponible = false;
     Serial.println("No se pudo leer el sensor de ambiente.");
+    analogWrite(PIN_VENTILADOR, 0);
+    Serial.println("Ventilador apagado: falta una lectura valida.");
     return;
   }
   
@@ -656,7 +760,10 @@ void leerAmbiente() {
   Serial.print(" C | Humedad: ");
   Serial.print(humedad, 1);
   Serial.println(" %");
+  float pmv = calcularPMV(temperatura, humedad);
+  controlarVentilador(pmv);
 }
+
 
 // Prueba 13: lectura analógica del sensor de luz.
 void leerLuz() {
@@ -696,6 +803,8 @@ void setup() {
   pinMode(PIN_LED_ROJO, OUTPUT);
   pinMode(PIN_BUZZER, OUTPUT);
   pinMode(PIN_PUERTA, INPUT_PULLUP);
+  pinMode(PIN_VENTILADOR, OUTPUT);
+  analogWrite(PIN_VENTILADOR, 0);
   sensorAmbiente.begin();
 
   prepararEEPROM();
