@@ -1,5 +1,7 @@
-// Control de acceso - Arduino Mega 2560
-// Prueba 13: RFID, PIN, máquina de estados, puerta, ambiente y luz
+// ============================================================
+// CONTROL DE ACCESO - ARDUINO MEGA 2560
+// Prueba 20: confirmar el paso al cerrar la puerta y activar el servo.
+// ============================================================
 
 #include <SPI.h>
 #include <MFRC522.h>
@@ -9,29 +11,51 @@
 #include <Keypad.h>
 #include <LiquidCrystal.h>
 #include <DHT.h>
+#include <Servo.h>
 #include <string.h>
 #include <math.h>
+
+// ============================================================
+// CONFIGURACION DEL MONTAJE FISICO
+// ============================================================
+
+const byte PUERTA_CERRADA = HIGH;
+const bool SANTIAGO_USA_7_BYTES = false;
+
+const byte RELE_ENCENDIDO = HIGH;
+const byte RELE_APAGADO = LOW;
+
+const unsigned long DURACION_FRANJA = 20000UL;
+const unsigned long DURACION_LED = 2000UL;
+const unsigned long DURACION_BLOQUEO = 10000UL;
+const unsigned long PLAZO_PUERTA = 15000UL;
+
+// El servo se activa después de confirmar el cierre con el Hall.
+const byte PIN_SERVO = 3;
+const byte ANGULO_REPOSO = 10;
+const byte ANGULO_ACTIVO = 180;
+const unsigned long DURACION_SERVO = 2000UL;
+
+Servo servoPuerta;
+bool servoActivo = false;
+unsigned long inicioServo = 0;  
 
 // ============================================================
 // PINES Y COMPONENTES
 // ============================================================
 
-// LCD: RS, E, D4, D5, D6, D7
+// LCD: RS, E, D4, D5, D6, D7.
 LiquidCrystal lcd(32, 33, 34, 35, 36, 37);
 
-// Lector RFID
 const byte PIN_SELECCION = 53;
 const byte PIN_RESET = 5;
-
 MFRC522 lector(PIN_SELECCION, PIN_RESET);
 
-// LED RGB y buzzer
-const byte PIN_LED_VERDE = 30;
-const byte PIN_LED_ROJO = 31;
+const byte PIN_LED_VERDE = 42;
+const byte PIN_LED_ROJO = 43;
 const byte PIN_BUZZER = 8;
 const byte PIN_VENTILADOR = 6;
 
-// Teclado matricial
 const byte FILAS = 4;
 const byte COLUMNAS = 4;
 
@@ -48,26 +72,29 @@ byte pinesColumnas[COLUMNAS] = {26, 27, 28, 29};
 Keypad teclado(makeKeymap(mapaTeclas), pinesFilas, pinesColumnas,
                FILAS, COLUMNAS);
 
-// Puerta: interruptor en Wokwi, sensor Hall en el montaje físico
 const byte PIN_PUERTA = 38;
-int lecturaAnteriorPuerta = -1;
-
-// Temperatura y humedad: DHT22 en Wokwi
 const byte PIN_DHT = 39;
-DHT sensorAmbiente(PIN_DHT, DHT11);
-
-// Sensor de luz: salida AO del módulo conectada a A0 del Mega
 const byte PIN_LUZ = A0;
 
-// Prueba 14: últimas lecturas para mostrar en el LCD
+DHT sensorAmbiente(PIN_DHT, DHT11);
+
 bool viendoAmbiente = false;
 bool ambienteDisponible = false;
 float ultimaTemperatura = 0;
 float ultimaHumedad = 0;
+float ultimoPMV = 0;
 int ultimaLuz = -1;
 
+// El Hall se consulta cada 50 ms. Se aceptan dos lecturas iguales.
+int muestraAnterior = -1;
+int lecturaEstablePuerta = -1;
+
+// Indica que se vio la puerta abierta durante la autorización actual.
+bool aperturaConfirmada = false;
+unsigned long inicioEsperaPuerta = 0;
+
 // ============================================================
-// USUARIOS, CONTRASEÑAS Y TURNOS
+// USUARIOS, TARJETAS Y TURNOS
 // ============================================================
 
 struct Usuario {
@@ -78,30 +105,32 @@ struct Usuario {
 };
 
 const byte CANTIDAD_USUARIOS = 3;
-const byte MARCA_USUARIOS_V3 = 0xA3;
+const byte INDICE_SANTIAGO = 2;
+const byte MARCA_USUARIOS_V4 = 0xA4;
 
 const Usuario usuariosIniciales[CANTIDAD_USUARIOS] = {
-  {{0xE6, 0xC5, 0xD4, 0x38}, "Steven",   "Operario",    "1234"},
-  {{0xA3, 0x72, 0xCA, 0x98}, "Sergio",   "Coordinador", "2468"},
-  {{0x62, 0xEC, 0xA9, 0x00}, "Santiago", "Gerente",     "1357"}
+  {{0x50, 0x02, 0x5C, 0xFA}, "Steven",   "Operario",    "1234"},
+  {{0x0D, 0x7C, 0x84, 0x5B}, "Sergio",   "Coordinador", "2468"},
+  {{0x53, 0x2E, 0x7C, 0x2E}, "Santiago", "Gerente",     "1357"}
+};
+
+const byte UID_SANTIAGO_7[] = {
+  0x04, 0x48, 0xA6, 0xA2, 0x85, 0x32, 0x80
 };
 
 Usuario usuarioActual;
 byte indiceUsuarioActual = 0;
 
 const byte MAX_INTENTOS = 3;
-byte intentosFallidos[CANTIDAD_USUARIOS] = {0, 0, 0};
+const byte MAX_USOS_PIN = 4;
 
-// Prueba 16: una posición por usuario, en el orden Steven, Sergio y Santiago.
+byte intentosFallidos[CANTIDAD_USUARIOS] = {0, 0, 0};
 bool presente[CANTIDAD_USUARIOS] = {false, false, false};
 
 char pinIngresado[5];
+char pinNuevo[5];
 byte digitosPIN = 0;
-
-// Tiempos de prueba en Wokwi
-const unsigned long DURACION_FRANJA = 20000UL;
-const unsigned long DURACION_LED = 2000UL;
-const unsigned long DURACION_BLOQUEO = 10000UL;
+bool confirmandoPIN = false;
 
 const char rolesPorFranja[3][12] = {
   "Operario",
@@ -114,55 +143,84 @@ unsigned long inicioFranja = 0;
 unsigned long inicioAviso = 0;
 
 // ============================================================
-// MEMORIA EEPROM
+// EEPROM: USUARIOS, PERFILES TERMICOS Y USOS DEL PIN
 // ============================================================
 
-// La posición 0 guarda la marca. Los usuarios empiezan en la 1.
-int direccionUsuario(byte indice) {
-  return 1 + indice * sizeof(Usuario);
-}
-
-void prepararEEPROM() {
-  if (EEPROM.read(0) == MARCA_USUARIOS_V3) {
-    Serial.println("EEPROM: usuarios ya registrados.");
-    return;
-  }
-
-  for (byte i = 0; i < CANTIDAD_USUARIOS; i++) {
-    EEPROM.put(direccionUsuario(i), usuariosIniciales[i]);
-  }
-
-  EEPROM.update(0, MARCA_USUARIOS_V3);
-  Serial.println("EEPROM: se guardaron los tres usuarios.");
-}
-
-// Prueba 15: perfiles térmicos de los usuarios
 enum PreferenciaTermica {
   PREFIERE_FRESCO,
   PREFIERE_TEMPLADO,
   PREFIERE_CALIDO
 };
 
-// Mismo orden que usuariosIniciales: Steven, Sergio y Santiago.
 const byte preferenciasIniciales[CANTIDAD_USUARIOS] = {
   PREFIERE_FRESCO,
   PREFIERE_TEMPLADO,
   PREFIERE_CALIDO
 };
 
-// Primer espacio libre después de los tres registros de usuario.
 const int DIR_MARCA_PERFILES = 1 + CANTIDAD_USUARIOS * sizeof(Usuario);
 const int DIR_PRIMER_PERFIL = DIR_MARCA_PERFILES + 1;
 const byte MARCA_PERFILES = 0xB1;
 
-// Prueba 18: contador de usos del PIN por usuario.
-const byte MAX_USOS_PIN = 4;
 const int DIR_PRIMER_CONTADOR = DIR_PRIMER_PERFIL + CANTIDAD_USUARIOS;
 const int DIR_MARCA_USOS = DIR_PRIMER_CONTADOR + CANTIDAD_USUARIOS;
 const byte MARCA_USOS = 0xC1;
 
-char pinNuevo[5];
-bool confirmandoPIN = false;
+int direccionUsuario(byte indice) {
+  return 1 + indice * sizeof(Usuario);
+}
+
+bool prepararEEPROM() {
+  byte marca = EEPROM.read(0);
+
+  if (marca == 0xA3 || marca == MARCA_USUARIOS_V4) {
+    for (byte i = 0; i < CANTIDAD_USUARIOS; i++) {
+      Usuario guardado;
+      EEPROM.get(direccionUsuario(i), guardado);
+
+      if (strncmp(guardado.nombre, usuariosIniciales[i].nombre,
+                  sizeof(guardado.nombre)) != 0 ||
+          strncmp(guardado.rol, usuariosIniciales[i].rol,
+                  sizeof(guardado.rol)) != 0 ||
+          guardado.pin[4] != '\0') {
+        return false;
+      }
+
+      for (byte j = 0; j < 4; j++) {
+        if (guardado.pin[j] < '0' || guardado.pin[j] > '9') {
+          return false;
+        }
+      }
+    }
+
+    Serial.println("EEPROM: usuarios y claves conservados.");
+    return true;
+  }
+
+  if (marca != 0xFF) {
+    return false;
+  }
+
+  for (byte i = 0; i < CANTIDAD_USUARIOS; i++) {
+    EEPROM.put(direccionUsuario(i), usuariosIniciales[i]);
+  }
+
+  EEPROM.update(0, MARCA_USUARIOS_V4);
+  Serial.println("EEPROM: se guardaron los tres usuarios.");
+  return true;
+}
+
+void prepararPerfilesTermicos() {
+  if (EEPROM.read(DIR_MARCA_PERFILES) == MARCA_PERFILES) {
+    return;
+  }
+
+  for (byte i = 0; i < CANTIDAD_USUARIOS; i++) {
+    EEPROM.update(DIR_PRIMER_PERFIL + i, preferenciasIniciales[i]);
+  }
+
+  EEPROM.update(DIR_MARCA_PERFILES, MARCA_PERFILES);
+}
 
 void prepararContadoresPIN() {
   if (EEPROM.read(DIR_MARCA_USOS) == MARCA_USOS) {
@@ -196,19 +254,9 @@ void registrarUsoPIN() {
   Serial.print(usuarioActual.nombre);
   Serial.print(": ");
   Serial.print(usos);
-  Serial.println(" de 4.");
-}
-
-void prepararPerfilesTermicos() {
-  if (EEPROM.read(DIR_MARCA_PERFILES) == MARCA_PERFILES) {
-    return;
-  }
-
-  for (byte i = 0; i < CANTIDAD_USUARIOS; i++) {
-    EEPROM.update(DIR_PRIMER_PERFIL + i, preferenciasIniciales[i]);
-  }
-
-  EEPROM.update(DIR_MARCA_PERFILES, MARCA_PERFILES);
+  Serial.print(" de ");
+  Serial.print(MAX_USOS_PIN);
+  Serial.println(".");
 }
 
 void mostrarPerfilTermico() {
@@ -230,7 +278,7 @@ void mostrarPerfilTermico() {
 }
 
 // ============================================================
-// MÁQUINA DE ESTADOS DEL ACCESO
+// MAQUINA DE ESTADOS
 // ============================================================
 
 enum EstadoAcceso {
@@ -241,7 +289,8 @@ enum EstadoAcceso {
   ACCESO_CONCEDIDO,
   ACCESO_DENEGADO,
   BLOQUEADO,
-  CAMBIANDO_PIN
+  CAMBIANDO_PIN,
+  ESPERANDO_CIERRE
 };
 
 enum MotivoDenegacion {
@@ -252,18 +301,18 @@ enum MotivoDenegacion {
 
 MotivoDenegacion motivo = TARJETA_DESCONOCIDA;
 
-StateMachine maquina(8, 16);  // 7 estados y 13 transiciones
+StateMachine maquina(9, 18);
 byte estadoSolicitado = REPOSO;
 
-// Condiciones que consulta la máquina para elegir la transición.
 bool pideReposo()         { return estadoSolicitado == REPOSO; }
 bool pideValidarTarjeta() { return estadoSolicitado == VALIDANDO_TARJETA; }
 bool pideEsperarPIN()     { return estadoSolicitado == ESPERANDO_PIN; }
 bool pideValidarPIN()     { return estadoSolicitado == VALIDANDO_PIN; }
+bool pideEsperarCierre()  { return estadoSolicitado == ESPERANDO_CIERRE; }
 bool pideConceder()       { return estadoSolicitado == ACCESO_CONCEDIDO; }
 bool pideDenegar()        { return estadoSolicitado == ACCESO_DENEGADO; }
 bool pideBloquear()       { return estadoSolicitado == BLOQUEADO; }
-bool pideCambiarPIN()     {return estadoSolicitado == CAMBIANDO_PIN; }
+bool pideCambiarPIN()     { return estadoSolicitado == CAMBIANDO_PIN; }
 
 void cambiarEstado(byte nuevoEstado) {
   estadoSolicitado = nuevoEstado;
@@ -313,6 +362,12 @@ void mostrarPantallaAmbiente() {
   lcd.print("*:Salir");
 }
 
+void mostrarAsteriscos() {
+  for (byte i = 0; i < digitosPIN; i++) {
+    lcd.print('*');
+  }
+}
+
 void mostrarPantallaPIN() {
   if (presente[indiceUsuarioActual]) {
     mostrarMensaje(usuarioActual.nombre, "Salida D: ");
@@ -320,9 +375,12 @@ void mostrarPantallaPIN() {
     mostrarMensaje(usuarioActual.nombre, "Entrada #: ");
   }
 
-  for (byte i = 0; i < digitosPIN; i++) {
-    lcd.print('*');
-  }
+  mostrarAsteriscos();
+}
+
+void mostrarCambioPIN(const char mensaje[]) {
+  mostrarMensaje(mensaje, "PIN: ");
+  mostrarAsteriscos();
 }
 
 bool estaEnTurno() {
@@ -330,23 +388,8 @@ bool estaEnTurno() {
 }
 
 // ============================================================
-// ACCIONES AL ENTRAR EN CADA ESTADO
+// PERSONAS PRESENTES
 // ============================================================
-
-void entrarReposo() {
-  viendoAmbiente = false;
-  
-  digitalWrite(PIN_LED_VERDE, LOW);
-  digitalWrite(PIN_LED_ROJO, LOW);
-  digitosPIN = 0;
-  mostrarRol();
-}
-
-void entrarEsperandoPIN() {
-  digitalWrite(PIN_LED_ROJO, LOW);
-  digitosPIN = 0;
-  mostrarPantallaPIN();
-}
 
 void mostrarPresentes() {
   byte cantidad = 0;
@@ -374,9 +417,55 @@ void mostrarPresentes() {
   Serial.println(cantidad);
 }
 
-void entrarConcedido() {
-  Serial.print("PIN correcto para ");
+// ============================================================
+// ACCIONES DE LOS ESTADOS
+// ============================================================
+
+void entrarReposo() {
+  viendoAmbiente = false;
+  aperturaConfirmada = false;
+  digitosPIN = 0;
+
+  digitalWrite(PIN_LED_VERDE, LOW);
+  digitalWrite(PIN_LED_ROJO, LOW);
+  mostrarRol();
+}
+
+void entrarEsperandoPIN() {
+  digitalWrite(PIN_LED_ROJO, LOW);
+  digitosPIN = 0;
+  mostrarPantallaPIN();
+}
+
+// PIN correcto: mostrar la instrucción y esperar al Hall.
+void entrarEsperandoCierre() {
+  inicioEsperaPuerta = millis();
+
+  int lecturaActual = digitalRead(PIN_PUERTA);
+  muestraAnterior = lecturaActual;
+
+  aperturaConfirmada = lecturaEstablePuerta != -1 &&
+                       lecturaEstablePuerta != PUERTA_CERRADA &&
+                       lecturaActual != PUERTA_CERRADA;
+
+  Serial.print("PIN valido para ");
   Serial.println(usuarioActual.nombre);
+
+  if (aperturaConfirmada) {
+    mostrarMensaje(usuarioActual.nombre, "Cierre la puerta");
+  } else {
+    mostrarMensaje(usuarioActual.nombre, "Abra la puerta");
+  }
+
+  mostrarPresentes();
+}
+
+// Solo se ejecuta cuando el Hall confirma el cierre autorizado.
+void entrarConcedido() {
+  // Dar la orden al servo en cuanto se confirma el movimiento.
+  servoPuerta.write(ANGULO_ACTIVO);
+  inicioServo = millis();
+  servoActivo = true;
 
   if (presente[indiceUsuarioActual]) {
     presente[indiceUsuarioActual] = false;
@@ -397,8 +486,13 @@ void entrarConcedido() {
   registrarUsoPIN();
 
   digitalWrite(PIN_LED_VERDE, HIGH);
+  digitalWrite(PIN_LED_ROJO, LOW);
   tone(PIN_BUZZER, 1500, 300);
   inicioAviso = millis();
+
+  if (ambienteDisponible) {
+    controlarVentilador(ultimoPMV);
+  }
 }
 
 void entrarDenegado() {
@@ -407,11 +501,13 @@ void entrarDenegado() {
 
     Serial.print("PIN incorrecto. Intento ");
     Serial.print(intentos);
-    Serial.println(" de 3.");
+    Serial.print(" de ");
+    Serial.println(MAX_INTENTOS);
 
     mostrarMensaje("PIN incorrecto", "Intento ");
     lcd.print(intentos);
-    lcd.print(" de 3");
+    lcd.print(" de ");
+    lcd.print(MAX_INTENTOS);
   } else if (motivo == FUERA_DE_TURNO) {
     Serial.print("Fuera de turno para el rol ");
     Serial.println(usuarioActual.rol);
@@ -421,9 +517,9 @@ void entrarDenegado() {
     mostrarMensaje("Tarjeta", "desconocida");
   }
 
+  digitalWrite(PIN_LED_VERDE, LOW);
   digitalWrite(PIN_LED_ROJO, HIGH);
   tone(PIN_BUZZER, 350, 300);
-
   inicioAviso = millis();
 }
 
@@ -431,18 +527,10 @@ void entrarBloqueado() {
   Serial.println("Acceso bloqueado por 10 segundos.");
   mostrarMensaje("Acceso bloqueado", "Espere 10 s");
 
+  digitalWrite(PIN_LED_VERDE, LOW);
   digitalWrite(PIN_LED_ROJO, HIGH);
   tone(PIN_BUZZER, 350, 1000);
-
   inicioAviso = millis();
-}
-
-void mostrarCambioPIN(const char mensaje[]) {
-  mostrarMensaje(mensaje, "PIN: ");
-
-  for (byte i = 0; i < digitosPIN; i++) {
-    lcd.print('*');
-  }
 }
 
 void entrarCambioPIN() {
@@ -451,8 +539,183 @@ void entrarCambioPIN() {
 
   confirmandoPIN = false;
   digitosPIN = 0;
+
   mostrarCambioPIN("Nuevo PIN y #");
   Serial.println("Cambio obligatorio. Escribe un PIN nuevo de 4 digitos.");
+}
+
+// ============================================================
+// TRANSICIONES
+// ============================================================
+
+void configurarMaquina() {
+  maquina.AddTransition(REPOSO, VALIDANDO_TARJETA, pideValidarTarjeta);
+
+  maquina.AddTransition(VALIDANDO_TARJETA, ESPERANDO_PIN, pideEsperarPIN);
+  maquina.AddTransition(VALIDANDO_TARJETA, ACCESO_DENEGADO, pideDenegar);
+
+  maquina.AddTransition(ESPERANDO_PIN, VALIDANDO_PIN, pideValidarPIN);
+  maquina.AddTransition(ESPERANDO_PIN, REPOSO, pideReposo);
+
+  maquina.AddTransition(VALIDANDO_PIN, ESPERANDO_CIERRE, pideEsperarCierre);
+  maquina.AddTransition(VALIDANDO_PIN, ACCESO_DENEGADO, pideDenegar);
+  maquina.AddTransition(VALIDANDO_PIN, BLOQUEADO, pideBloquear);
+  maquina.AddTransition(VALIDANDO_PIN, REPOSO, pideReposo);
+  maquina.AddTransition(VALIDANDO_PIN, CAMBIANDO_PIN, pideCambiarPIN);
+
+  maquina.AddTransition(ESPERANDO_CIERRE, ACCESO_CONCEDIDO, pideConceder);
+  maquina.AddTransition(ESPERANDO_CIERRE, REPOSO, pideReposo);
+
+  maquina.AddTransition(ACCESO_CONCEDIDO, REPOSO, pideReposo);
+  maquina.AddTransition(ACCESO_CONCEDIDO, CAMBIANDO_PIN, pideCambiarPIN);
+
+  maquina.AddTransition(ACCESO_DENEGADO, ESPERANDO_PIN, pideEsperarPIN);
+  maquina.AddTransition(ACCESO_DENEGADO, REPOSO, pideReposo);
+
+  maquina.AddTransition(BLOQUEADO, REPOSO, pideReposo);
+  maquina.AddTransition(CAMBIANDO_PIN, REPOSO, pideReposo);
+
+  maquina.SetOnEntering(REPOSO, entrarReposo);
+  maquina.SetOnEntering(ESPERANDO_PIN, entrarEsperandoPIN);
+  maquina.SetOnEntering(ESPERANDO_CIERRE, entrarEsperandoCierre);
+  maquina.SetOnEntering(ACCESO_CONCEDIDO, entrarConcedido);
+  maquina.SetOnEntering(ACCESO_DENEGADO, entrarDenegado);
+  maquina.SetOnEntering(BLOQUEADO, entrarBloqueado);
+  maquina.SetOnEntering(CAMBIANDO_PIN, entrarCambioPIN);
+
+  maquina.SetState(REPOSO, false, true);
+}
+
+// ============================================================
+// HORARIO Y RFID
+// ============================================================
+
+void actualizarHorario() {
+  if (millis() - inicioFranja < DURACION_FRANJA) {
+    return;
+  }
+
+  inicioFranja += DURACION_FRANJA;
+  franjaActual++;
+
+  if (franjaActual == 3) {
+    franjaActual = 0;
+  }
+
+  Serial.print("Rol habilitado: ");
+  Serial.println(rolesPorFranja[franjaActual]);
+
+  byte estado = maquina.GetState();
+
+  if ((estado == ESPERANDO_PIN || estado == VALIDANDO_PIN) &&
+      !presente[indiceUsuarioActual]) {
+    Serial.println("Cambio de turno. Presenta una tarjeta.");
+    cambiarEstado(REPOSO);
+  } else if (estado == REPOSO && !viendoAmbiente) {
+    mostrarRol();
+  }
+}
+
+bool coincideTarjeta(byte indice) {
+  if (indice == INDICE_SANTIAGO && SANTIAGO_USA_7_BYTES) {
+    return lector.uid.size == sizeof(UID_SANTIAGO_7) &&
+           memcmp(lector.uid.uidByte, UID_SANTIAGO_7,
+                  sizeof(UID_SANTIAGO_7)) == 0;
+  }
+
+  return lector.uid.size == sizeof(usuariosIniciales[indice].uid) &&
+         memcmp(lector.uid.uidByte, usuariosIniciales[indice].uid,
+                sizeof(usuariosIniciales[indice].uid)) == 0;
+}
+
+void validarTarjeta() {
+  actualizarHorario();
+
+  for (byte i = 0; i < CANTIDAD_USUARIOS; i++) {
+    if (!coincideTarjeta(i)) continue;
+
+    indiceUsuarioActual = i;
+    EEPROM.get(direccionUsuario(i), usuarioActual);
+
+    if (!presente[i] && !estaEnTurno()) {
+      motivo = FUERA_DE_TURNO;
+      cambiarEstado(ACCESO_DENEGADO);
+      return;
+    }
+
+    Serial.print("Usuario reconocido: ");
+    Serial.print(usuarioActual.nombre);
+    Serial.print(" | ");
+    Serial.println(usuarioActual.rol);
+
+    if (presente[i]) {
+      Serial.println("Salida: escribe tu PIN y pulsa D.");
+    } else {
+      Serial.println("Entrada: escribe tu PIN y pulsa #.");
+    }
+
+    cambiarEstado(ESPERANDO_PIN);
+    return;
+  }
+
+  motivo = TARJETA_DESCONOCIDA;
+  cambiarEstado(ACCESO_DENEGADO);
+}
+
+void leerTarjeta() {
+  if (maquina.GetState() != REPOSO) return;
+  if (!lector.PICC_IsNewCardPresent()) return;
+  if (!lector.PICC_ReadCardSerial()) return;
+
+  viendoAmbiente = false;
+  cambiarEstado(VALIDANDO_TARJETA);
+
+  Serial.print("UID leido: ");
+
+  for (byte i = 0; i < lector.uid.size; i++) {
+    if (i > 0) Serial.print(':');
+    if (lector.uid.uidByte[i] < 0x10) Serial.print('0');
+    Serial.print(lector.uid.uidByte[i], HEX);
+  }
+
+  Serial.println();
+  validarTarjeta();
+  lector.PICC_HaltA();
+}
+
+// ============================================================
+// PIN Y TECLADO
+// ============================================================
+
+void validarPIN() {
+  actualizarHorario();
+
+  if (maquina.GetState() != VALIDANDO_PIN) return;
+
+  pinIngresado[digitosPIN] = '\0';
+
+  if (strcmp(pinIngresado, usuarioActual.pin) != 0) {
+    intentosFallidos[indiceUsuarioActual]++;
+
+    if (intentosFallidos[indiceUsuarioActual] >= MAX_INTENTOS) {
+      cambiarEstado(BLOQUEADO);
+    } else {
+      motivo = PIN_INCORRECTO;
+      cambiarEstado(ACCESO_DENEGADO);
+    }
+
+    return;
+  }
+
+  intentosFallidos[indiceUsuarioActual] = 0;
+
+  if (debeCambiarPIN()) {
+    Serial.println("Cambio pendiente. Actualiza tu PIN y presenta la tarjeta de nuevo.");
+    cambiarEstado(CAMBIANDO_PIN);
+    return;
+  }
+
+  cambiarEstado(ESPERANDO_CIERRE);
 }
 
 void leerCambioPIN(char tecla) {
@@ -470,7 +733,7 @@ void leerCambioPIN(char tecla) {
       digitosPIN++;
     }
   } else if (tecla == '#') {
-    if (digitosPIN < 4) {
+    if (digitosPIN != 4) {
       mostrarCambioPIN("Faltan digitos");
       return;
     }
@@ -515,180 +778,18 @@ void leerCambioPIN(char tecla) {
   }
 }
 
-// ============================================================
-// TRANSICIONES ENTRE ESTADOS
-// ============================================================
-
-void configurarMaquina() {
-  maquina.AddTransition(REPOSO, VALIDANDO_TARJETA, pideValidarTarjeta);
-
-  maquina.AddTransition(VALIDANDO_TARJETA, ESPERANDO_PIN, pideEsperarPIN);
-  maquina.AddTransition(VALIDANDO_TARJETA, ACCESO_DENEGADO, pideDenegar);
-
-  maquina.AddTransition(ESPERANDO_PIN, VALIDANDO_PIN, pideValidarPIN);
-  maquina.AddTransition(ESPERANDO_PIN, REPOSO, pideReposo);
-
-  maquina.AddTransition(VALIDANDO_PIN, ACCESO_CONCEDIDO, pideConceder);
-  maquina.AddTransition(VALIDANDO_PIN, ACCESO_DENEGADO, pideDenegar);
-  maquina.AddTransition(VALIDANDO_PIN, BLOQUEADO, pideBloquear);
-  maquina.AddTransition(VALIDANDO_PIN, REPOSO, pideReposo);
-
-  maquina.AddTransition(ACCESO_CONCEDIDO, REPOSO, pideReposo);
-
-  maquina.AddTransition(ACCESO_DENEGADO, ESPERANDO_PIN, pideEsperarPIN);
-  maquina.AddTransition(ACCESO_DENEGADO, REPOSO, pideReposo);
-
-  maquina.AddTransition(BLOQUEADO, REPOSO, pideReposo);
-
-  maquina.SetOnEntering(REPOSO, entrarReposo);
-  maquina.SetOnEntering(ESPERANDO_PIN, entrarEsperandoPIN);
-  maquina.SetOnEntering(ACCESO_CONCEDIDO, entrarConcedido);
-  maquina.SetOnEntering(ACCESO_DENEGADO, entrarDenegado);
-  maquina.SetOnEntering(BLOQUEADO, entrarBloqueado);
-  maquina.AddTransition(ACCESO_CONCEDIDO, CAMBIANDO_PIN, pideCambiarPIN);
-  maquina.AddTransition(VALIDANDO_PIN, CAMBIANDO_PIN, pideCambiarPIN);
-  maquina.AddTransition(CAMBIANDO_PIN, REPOSO, pideReposo);
-
-  maquina.SetOnEntering(CAMBIANDO_PIN, entrarCambioPIN);
-
-  maquina.SetState(REPOSO, false, true);
-}
-
-// ============================================================
-// CAMBIO AUTOMÁTICO DE TURNO
-// ============================================================
-
-void actualizarHorario() {
-  if (millis() - inicioFranja < DURACION_FRANJA) {
-    return;
-  }
-
-  inicioFranja += DURACION_FRANJA;
-  franjaActual++;
-
-  if (franjaActual == 3) {
-    franjaActual = 0;
-  }
-
-  Serial.print("Rol habilitado: ");
-  Serial.println(rolesPorFranja[franjaActual]);
+void leerTeclado() {
+  char tecla = teclado.getKey();
+  if (tecla == NO_KEY) return;
 
   byte estado = maquina.GetState();
 
-  if ((estado == ESPERANDO_PIN || estado == VALIDANDO_PIN) && !presente[indiceUsuarioActual]) {
-    Serial.println("Cambio de turno. Presenta una tarjeta.");
-    cambiarEstado(REPOSO);
-  } else if (estado == REPOSO && !viendoAmbiente) {
-    mostrarRol();
-  }
-}
-
-// ============================================================
-// LECTURA Y VALIDACIÓN DE LA TARJETA RFID
-// ============================================================
-
-void validarTarjeta() {
-  actualizarHorario();
-
-  for (byte i = 0; i < CANTIDAD_USUARIOS; i++) {
-    EEPROM.get(direccionUsuario(i), usuarioActual);
-
-    if (lector.uid.size == sizeof(usuarioActual.uid) &&
-        memcmp(lector.uid.uidByte, usuarioActual.uid,
-               sizeof(usuarioActual.uid)) == 0) {
-      indiceUsuarioActual = i;
-
-      if (presente[i] || estaEnTurno()) {
-        Serial.print("Usuario reconocido: ");
-        Serial.print(usuarioActual.nombre);
-        Serial.print(" | ");
-        Serial.println(usuarioActual.rol);
-        if (presente[i]) {
-          Serial.println("Salida: escribe tu PIN y pulsa D.");
-        } else {
-          Serial.println("Entrada: escribe tu PIN y pulsa #.");
-        }
-
-        cambiarEstado(ESPERANDO_PIN);
-      } else {
-        motivo = FUERA_DE_TURNO;
-        cambiarEstado(ACCESO_DENEGADO);
-      }
-      return;
-    }
-  }
-
-  motivo = TARJETA_DESCONOCIDA;
-  cambiarEstado(ACCESO_DENEGADO);
-}
-
-void leerTarjeta() {
-  if (maquina.GetState() != REPOSO) return;
-  if (!lector.PICC_IsNewCardPresent()) return;
-  if (!lector.PICC_ReadCardSerial()) return;
-  
-  viendoAmbiente = false;
-  cambiarEstado(VALIDANDO_TARJETA);
-
-  Serial.print("UID leido: ");
-
-  for (byte i = 0; i < lector.uid.size; i++) {
-    if (i > 0) Serial.print(':');
-    if (lector.uid.uidByte[i] < 0x10) Serial.print('0');
-    Serial.print(lector.uid.uidByte[i], HEX);
-  }
-
-  Serial.println();
-  validarTarjeta();
-  lector.PICC_HaltA();
-}
-
-// ============================================================
-// TECLADO Y VALIDACIÓN DEL PIN
-// ============================================================
-
-void validarPIN() {
-  actualizarHorario();
-
-  // Si venció el turno, actualizarHorario() ya canceló el ingreso.
-  if (maquina.GetState() != VALIDANDO_PIN) return;
-
-  pinIngresado[digitosPIN] = '\0';
-
-  if (strcmp(pinIngresado, usuarioActual.pin) == 0) {
-    intentosFallidos[indiceUsuarioActual] = 0;
-
-  if (debeCambiarPIN()) {
-    Serial.println("Cambio pendiente. Actualiza tu PIN y presenta la tarjeta de nuevo.");
-    cambiarEstado(CAMBIANDO_PIN);
-  } else {
-    cambiarEstado(ACCESO_CONCEDIDO);
-  }
-  } else {
-    intentosFallidos[indiceUsuarioActual]++;
-
-    if (intentosFallidos[indiceUsuarioActual] >= MAX_INTENTOS) {
-      cambiarEstado(BLOQUEADO);
-    } else {
-      motivo = PIN_INCORRECTO;
-      cambiarEstado(ACCESO_DENEGADO);
-    }
-  }
-}
-
-void leerTeclado() {
-    char tecla = teclado.getKey();
-
-  if (tecla == NO_KEY) {
+  if (estado == CAMBIANDO_PIN) {
+    leerCambioPIN(tecla);
     return;
   }
 
-  if (maquina.GetState() == CAMBIANDO_PIN) {
-  leerCambioPIN(tecla);
-  return;
-  }
-
-  if (maquina.GetState() == REPOSO) {
+  if (estado == REPOSO) {
     if (tecla == 'A') {
       viendoAmbiente = true;
       mostrarPantallaAmbiente();
@@ -700,33 +801,38 @@ void leerTeclado() {
     return;
   }
 
-  if (maquina.GetState() != ESPERANDO_PIN) {
-    return;
-  }
+  if (estado != ESPERANDO_PIN) return;
 
   if (tecla == '*') {
     digitosPIN = 0;
     mostrarPantallaPIN();
     Serial.println("PIN borrado. Escribelo de nuevo.");
-  } else if (tecla == '#' || tecla == 'D') {
-  if (presente[indiceUsuarioActual] && tecla == '#') {
-    mostrarMensaje("Ya esta dentro", "D: salir con PIN");
     return;
   }
 
-  if (!presente[indiceUsuarioActual] && tecla == 'D') {
-    mostrarMensaje("Esta fuera", "#: confirmar");
-    return;
-  }
+  if (tecla == '#' || tecla == 'D') {
+    if (presente[indiceUsuarioActual] && tecla == '#') {
+      mostrarMensaje("Ya esta dentro", "D: salir con PIN");
+      return;
+    }
 
-  if (digitosPIN == 4) {
-      cambiarEstado(VALIDANDO_PIN);
-      validarPIN();
-    } else {
+    if (!presente[indiceUsuarioActual] && tecla == 'D') {
+      mostrarMensaje("Esta fuera", "#: confirmar");
+      return;
+    }
+
+    if (digitosPIN != 4) {
       mostrarMensaje("PIN incompleto", "Faltan digitos");
       Serial.println("Completa los 4 digitos.");
+      return;
     }
-  } else if (tecla >= '0' && tecla <= '9' && digitosPIN < 4) {
+
+    cambiarEstado(VALIDANDO_PIN);
+    validarPIN();
+    return;
+  }
+
+  if (tecla >= '0' && tecla <= '9' && digitosPIN < 4) {
     pinIngresado[digitosPIN] = tecla;
     digitosPIN++;
     mostrarPantallaPIN();
@@ -734,19 +840,82 @@ void leerTeclado() {
 }
 
 // ============================================================
-// DURACIÓN DE LOS AVISOS Y DEL BLOQUEO
+// PUERTA: CONFIRMACION DEL PASO CON EL HALL
+// ============================================================
+
+void revisarPuerta() {
+  bool esperandoCierre = maquina.GetState() == ESPERANDO_CIERRE;
+
+  if (esperandoCierre && millis() - inicioEsperaPuerta >= PLAZO_PUERTA) {
+    Serial.println("Tiempo agotado. Movimiento cancelado.");
+    mostrarPresentes();
+    cambiarEstado(REPOSO);
+    return;
+  }
+
+  int lectura = digitalRead(PIN_PUERTA);
+
+  // Dos consultas consecutivas iguales confirman la posición.
+  if (lectura != muestraAnterior) {
+    muestraAnterior = lectura;
+    return;
+  }
+
+  bool cerrada = lectura == PUERTA_CERRADA;
+
+  if (lectura != lecturaEstablePuerta) {
+    lecturaEstablePuerta = lectura;
+
+    if (cerrada) {
+      Serial.println("Puerta cerrada.");
+    } else {
+      Serial.println("Puerta abierta.");
+    }
+  }
+
+  if (!esperandoCierre) return;
+
+  if (!cerrada) {
+    if (!aperturaConfirmada) {
+      aperturaConfirmada = true;
+      mostrarMensaje(usuarioActual.nombre, "Cierre la puerta");
+    }
+    return;
+  }
+
+  // El Hall vio la puerta abierta y ahora confirma que se cerró.
+  // Esta transición activa el servo y registra un solo movimiento.
+  if (aperturaConfirmada) {
+    aperturaConfirmada = false;
+    Serial.println("Paso confirmado al cerrar la puerta.");
+    cambiarEstado(ACCESO_CONCEDIDO);
+  }
+}
+
+// ============================================================
+// RETORNO DEL SERVO, AVISOS Y BLOQUEO
 // ============================================================
 
 void revisarAvisos() {
+  unsigned long ahora = millis();
+
+  // El servo vuelve solo. La lectura de los demás sensores continúa.
+  if (servoActivo && ahora - inicioServo >= DURACION_SERVO) {
+    servoPuerta.write(ANGULO_REPOSO);
+    servoActivo = false;
+    Serial.println("Servo en reposo.");
+  }
+
   byte estado = maquina.GetState();
-  unsigned long tiempoPasado = millis() - inicioAviso;
+  unsigned long tiempoPasado = ahora - inicioAviso;
 
   if (estado == BLOQUEADO && tiempoPasado >= DURACION_BLOQUEO) {
     intentosFallidos[indiceUsuarioActual] = 0;
     Serial.println("Bloqueo terminado. Presenta una tarjeta.");
     cambiarEstado(REPOSO);
 
-  } else if (estado == ACCESO_CONCEDIDO && tiempoPasado >= DURACION_LED) {
+  } else if (estado == ACCESO_CONCEDIDO &&
+             tiempoPasado >= DURACION_LED && !servoActivo) {
     if (debeCambiarPIN()) {
       cambiarEstado(CAMBIANDO_PIN);
     } else {
@@ -766,39 +935,19 @@ void revisarAvisos() {
 }
 
 // ============================================================
-// SENSORES: PUERTA, TEMPERATURA, HUMEDAD Y LUZ
+// CONFORT TERMICO Y VENTILADOR
 // ============================================================
 
-// Prueba 11: informa la posición inicial y cada cambio de la puerta.
-void revisarPuerta() {
-  int lecturaActual = digitalRead(PIN_PUERTA);
-
-  if (lecturaActual == lecturaAnteriorPuerta) {
-    return;
-  }
-
-  lecturaAnteriorPuerta = lecturaActual;
-
-  if (lecturaActual == HIGH) {
-    Serial.println("Puerta cerrada.");
-  } else {
-    Serial.println("Puerta abierta.");
-  }
-}
-
-
 float calcularPMV(float temperatura, float humedad) {
-  const float metabolismo = 58.15;       // 1,0 met en W/m²
-  const float aislamiento = 0.155 * 0.5; // 0,5 clo en m²·K/W
+  const float metabolismo = 58.15;
+  const float aislamiento = 0.155 * 0.5;
   const float areaRopa = 1.0 + 1.29 * aislamiento;
-  const float velocidadAire = 0.10;      // m/s
+  const float velocidadAire = 0.10;
 
   float presionVapor = humedad * 10.0 *
       exp(16.6536 - 4030.183 / (temperatura + 235.0));
 
   float temperaturaPiel = 35.7 - 0.028 * metabolismo;
-
-  // Buscamos la temperatura de la superficie de la ropa.
   float inferior = min(temperatura, temperaturaPiel);
   float superior = max(temperatura, temperaturaPiel);
   float perdidaPorRopa = 0;
@@ -812,7 +961,8 @@ float calcularPMV(float temperatura, float humedad) {
     float conveccion = max(conveccionNatural, conveccionForzada);
 
     float radiacion = 3.96e-8 *
-        (pow(temperaturaRopa + 273.0, 4) - pow(temperatura + 273.0, 4));
+        (pow(temperaturaRopa + 273.0, 4) -
+         pow(temperatura + 273.0, 4));
 
     perdidaPorRopa = areaRopa * (radiacion + conveccion * diferencia);
 
@@ -823,84 +973,82 @@ float calcularPMV(float temperatura, float humedad) {
     }
   }
 
-  float perdidaPiel = 0.00305 * (5733.0 - 6.99 * metabolismo - presionVapor);
-  float respiracionHumeda = 0.000017 * metabolismo * (5867.0 - presionVapor);
-  float respiracionSeca = 0.0014 * metabolismo * (34.0 - temperatura);
+  float perdidaPiel =
+      0.00305 * (5733.0 - 6.99 * metabolismo - presionVapor);
+  float respiracionHumeda =
+      0.000017 * metabolismo * (5867.0 - presionVapor);
+  float respiracionSeca =
+      0.0014 * metabolismo * (34.0 - temperatura);
 
-  // Para la actividad elegida de 1,0 met, el término de sudoración es cero.
   float balance = metabolismo - perdidaPiel - respiracionHumeda
                 - respiracionSeca - perdidaPorRopa;
 
   return (0.303 * exp(-0.036 * metabolismo) + 0.028) * balance;
 }
 
-
 void controlarVentilador(float pmv) {
   byte cantidadPresentes = 0;
   float sumaUmbrales = 0;
 
   for (byte i = 0; i < CANTIDAD_USUARIOS; i++) {
-    if (presente[i]) {
-      byte preferencia = EEPROM.read(DIR_PRIMER_PERFIL + i);
+    if (!presente[i]) continue;
 
-      if (preferencia == PREFIERE_FRESCO) {
-        sumaUmbrales += 0.2;
-      } else if (preferencia == PREFIERE_CALIDO) {
-        sumaUmbrales += 0.8;
-      } else {
-        sumaUmbrales += 0.5;
-      }
+    byte preferencia = EEPROM.read(DIR_PRIMER_PERFIL + i);
 
-      cantidadPresentes++;
+    if (preferencia == PREFIERE_FRESCO) {
+      sumaUmbrales += 0.2;
+    } else if (preferencia == PREFIERE_CALIDO) {
+      sumaUmbrales += 0.8;
+    } else {
+      sumaUmbrales += 0.5;
     }
+
+    cantidadPresentes++;
   }
 
   Serial.print("PMV: ");
   Serial.print(pmv, 2);
 
   if (cantidadPresentes == 0) {
-    analogWrite(PIN_VENTILADOR, 0);
+    digitalWrite(PIN_VENTILADOR, RELE_APAGADO);
     Serial.println(" | Sin personas | Ventilador: APAGADO");
     return;
   }
 
   float umbralGrupo = sumaUmbrales / cantidadPresentes;
-  byte potencia = 0;
 
   Serial.print(" | Umbral del grupo: ");
   Serial.print(umbralGrupo, 2);
 
-  if (pmv > umbralGrupo + 0.5) {
-    potencia = 255;
-    Serial.print(" | Ventilador: ALTO");
-  } else if (pmv > umbralGrupo) {
-    potencia = 128;
-    Serial.print(" | Ventilador: MEDIO");
+  if (pmv > umbralGrupo) {
+    digitalWrite(PIN_VENTILADOR, RELE_ENCENDIDO);
+    Serial.println(" | Ventilador: ENCENDIDO");
   } else {
-    Serial.print(" | Ventilador: APAGADO");
+    digitalWrite(PIN_VENTILADOR, RELE_APAGADO);
+    Serial.println(" | Ventilador: APAGADO");
   }
-
-  analogWrite(PIN_VENTILADOR, potencia);
-  Serial.print(" | PWM: ");
-  Serial.println(potencia);
 }
 
+// ============================================================
+// TEMPERATURA, HUMEDAD Y LUZ
+// ============================================================
 
-// Prueba 12: temperatura en grados Celsius y humedad en porcentaje.
 void leerAmbiente() {
   float temperatura = sensorAmbiente.readTemperature();
   float humedad = sensorAmbiente.readHumidity();
 
   if (isnan(temperatura) || isnan(humedad)) {
     ambienteDisponible = false;
-    Serial.println("No se pudo leer el sensor de ambiente.");
-    analogWrite(PIN_VENTILADOR, 0);
+    digitalWrite(PIN_VENTILADOR, RELE_APAGADO);
+
+    Serial.println("No se pudo leer el DHT11.");
     Serial.println("Ventilador apagado: falta una lectura valida.");
     return;
   }
-  
+
   ultimaTemperatura = temperatura;
   ultimaHumedad = humedad;
+  ultimoPMV = calcularPMV(temperatura, humedad);
   ambienteDisponible = true;
 
   Serial.print("Temperatura: ");
@@ -908,12 +1056,10 @@ void leerAmbiente() {
   Serial.print(" C | Humedad: ");
   Serial.print(humedad, 1);
   Serial.println(" %");
-  float pmv = calcularPMV(temperatura, humedad);
-  controlarVentilador(pmv);
+
+  controlarVentilador(ultimoPMV);
 }
 
-
-// Prueba 13: lectura analógica del sensor de luz.
 void leerLuz() {
   ultimaLuz = analogRead(PIN_LUZ);
 
@@ -926,7 +1072,7 @@ void leerLuz() {
 }
 
 // ============================================================
-// TAREAS PERIÓDICAS
+// TAREAS PERIODICAS
 // ============================================================
 
 AsyncTask tareaHorario(50, true, actualizarHorario);
@@ -937,27 +1083,41 @@ AsyncTask tareaPuerta(50, true, revisarPuerta);
 AsyncTask tareaAmbiente(2000, true, leerAmbiente);
 AsyncTask tareaLuz(2000, true, leerLuz);
 
+bool sistemaListo = false;
+
 // ============================================================
-// INICIALIZACIÓN Y CICLO PRINCIPAL
+// SETUP Y LOOP
 // ============================================================
 
 void setup() {
   Serial.begin(9600);
-  SPI.begin();
-  lector.PCD_Init();
-  lcd.begin(16, 2);
+
+  digitalWrite(PIN_VENTILADOR, RELE_APAGADO);
+  pinMode(PIN_VENTILADOR, OUTPUT);
 
   pinMode(PIN_LED_VERDE, OUTPUT);
   pinMode(PIN_LED_ROJO, OUTPUT);
   pinMode(PIN_BUZZER, OUTPUT);
   pinMode(PIN_PUERTA, INPUT_PULLUP);
-  pinMode(PIN_VENTILADOR, OUTPUT);
-  analogWrite(PIN_VENTILADOR, 0);
+
+  servoPuerta.write(ANGULO_REPOSO);
+  servoPuerta.attach(PIN_SERVO);
+
+  lcd.begin(16, 2);
+  SPI.begin();
+  lector.PCD_Init();
   sensorAmbiente.begin();
 
-  prepararEEPROM();
+  if (!prepararEEPROM()) {
+    mostrarMensaje("Revisar EEPROM", "Ver monitor");
+    Serial.println("El formato de usuarios guardado es distinto.");
+    Serial.println("Revisa la version anterior antes de modificar la EEPROM.");
+    return;
+  }
+
   prepararPerfilesTermicos();
   prepararContadoresPIN();
+
   inicioFranja = millis();
   configurarMaquina();
 
@@ -972,9 +1132,13 @@ void setup() {
   tareaPuerta.Start();
   tareaAmbiente.Start();
   tareaLuz.Start();
+
+  sistemaListo = true;
 }
 
 void loop() {
+  if (!sistemaListo) return;
+
   tareaHorario.Update();
   tareaRFID.Update();
   tareaTeclado.Update();
